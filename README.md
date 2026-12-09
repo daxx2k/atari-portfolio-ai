@@ -59,7 +59,7 @@ The enclosure files are hosted on MakerWorld; firmware, DOS software and wiring 
 
 The current prerelease is [v0.4.16](https://github.com/daxx2k/atari-portfolio-ai/releases/tag/v0.4.16). It pairs **ESP32 firmware 0.4.16** with **Portfolio client 0.4.14**; their version numbers are independent.
 
-1. Follow [BUILD.md](docs/BUILD.md) to build and upload the ESP32 firmware for the supported board. v0.4.16 ships as source; the DOS client is included as a ready-to-copy binary.
+1. For an existing compatible Waveshare ESP32-S3-CAM-OV5640 V1.1 setup (16 MB flash, OPI PSRAM, Huge APP), [download the v0.4.16 app update ZIP](https://github.com/daxx2k/atari-portfolio-ai/releases/download/v0.4.16/AtariPortfolioAI-0.4.16-ESP32-S3-AppUpdate.zip) and follow its README. For a first installation, build and upload from source using [BUILD.md](docs/BUILD.md). The ZIP is an application update, not a first-install image.
 2. Copy `portfolio/AI.COM` to the Portfolio memory card.
 3. Copy `config/AISETUP.EXAMPLE.TXT` to the card as `AISETUP.TXT`. Fill in your Wi-Fi credentials, OpenAI API key, location and time zone.
 4. Disconnect the card from USB before inserting it into the Portfolio. **Never connect card USB while the card is inserted in the Portfolio.**
