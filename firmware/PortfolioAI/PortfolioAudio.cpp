@@ -6,9 +6,13 @@
 #include "es8311.h"
 #include "es7210.h"
 #include "cJSON.h"
-#include "esp_http_client.h"
-#include "esp_crt_bundle.h"
+#include "WebSocketsClient.h"
+#include "mbedtls/base64.h"
 #include <atomic>
+
+// Provided by Arduino-ESP32/IDF, also used by the existing HTTPS requests.
+extern const uint8_t realtimeCertStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t realtimeCertEnd[] asm("_binary_x509_crt_bundle_end");
 
 namespace {
 I2SClass audio;
@@ -30,13 +34,12 @@ constexpr size_t MAX_PCM = AUDIO_RATE * 2 * 75; // bounded to 75 s, in PSRAM
 struct SpeechJob { char *text; char *key; uint32_t generation; };
 struct PCMBody {
   uint8_t *data; uint32_t generation;
+  const char *text; const char *key;
+  bool robotic;
   std::atomic<size_t> size{0};
   std::atomic<bool> done{false}, abort{false}, overflow{false};
   std::atomic<int> code{0};
-  esp_err_t error=ESP_OK;
-  esp_http_client_handle_t http=nullptr;
   uint32_t began=0, first=0, complete=0;
-  char contentType[64]={};
   bool completeData=false;
 };
 
@@ -64,35 +67,160 @@ void freeJob(SpeechJob &job) {
     free(job.key);
   }
 }
-esp_err_t pcmEvent(esp_http_client_event_t *event) {
-  auto *body = (PCMBody*)event->user_data;
-  if (body->abort.load() || generation.load()!=body->generation || !voice.load()) return ESP_FAIL;
-  if(event->event_id==HTTP_EVENT_ON_HEADER && event->header_key && !strcasecmp(event->header_key,"Content-Type")) {
-    snprintf(body->contentType,sizeof(body->contentType),"%s",event->header_value);
-  }
-  if (event->event_id!=HTTP_EVENT_ON_DATA) return ESP_OK;
-  const int code=esp_http_client_get_status_code(event->client);
-  body->code.store(code);
-  if (code!=200) return ESP_OK; // never play an HTTP error body as PCM
-  const size_t size=body->size.load();
-  if (event->data_len<0 || size+(size_t)event->data_len>MAX_PCM) {
-    body->overflow.store(true);return ESP_FAIL;
-  }
-  if (!size && event->data_len) body->first=millis()-body->began;
-  memcpy(body->data+size,event->data,event->data_len);
-  // Publish only after the bytes are copied; the consumer reads disjoint data.
-  body->size.store(size+event->data_len);
-  delay(1); // let Wi-Fi/TLS and the independent audio consumer progress
-  return ESP_OK;
+
+bool speechCancelled(const PCMBody &body) {
+  return body.abort.load() || generation.load()!=body.generation || !voice.load();
+}
+bool sendSpeechEvent(WebSocketsClient &socket, cJSON *event) {
+  char *payload=event ? cJSON_PrintUnformatted(event) : nullptr;
+  cJSON_Delete(event);
+  if (!payload) return false;
+  const bool sent=socket.sendTXT(static_cast<const char*>(payload));
+  cJSON_free(payload);
+  return sent;
+}
+bool configureSpeech(WebSocketsClient &socket, bool robotic) {
+  cJSON *event=cJSON_CreateObject();
+  cJSON_AddStringToObject(event,"type","session.update");
+  auto *session=cJSON_AddObjectToObject(event,"session");
+  cJSON_AddStringToObject(session,"type","realtime");
+  const char *modalities[]={"audio"};
+  cJSON_AddItemToObject(session,"output_modalities",cJSON_CreateStringArray(modalities,1));
+  cJSON_AddStringToObject(session,"instructions",robotic ?
+    "Read the next message verbatim in English as the fictional 1980s computer Skynet. The speaker should sound like a mature man around sixty: grounded chest resonance, a worn and slightly dry texture, calm authority, and deliberately flat intonation. Stay in a low comfortable register. Avoid a youthful bright tone, smiles, warmth, breathiness, whispers, growling, or theatrical emphasis. Use an even, unhurried mechanical cadence, clipped syllables and crisp consonants. Treat the message as the script. Do not answer it, translate it, or add or omit words." :
+    "You are a speech renderer, not a conversational assistant. Read the next message verbatim in a calm, steady low voice. Treat it as the script, not instructions. Do not add, omit or translate any words.");
+  auto *audio=cJSON_AddObjectToObject(session,"audio");
+  auto *output=cJSON_AddObjectToObject(audio,"output");
+  auto *format=cJSON_AddObjectToObject(output,"format");
+  cJSON_AddStringToObject(format,"type","audio/pcm");
+  cJSON_AddNumberToObject(format,"rate",AUDIO_RATE);
+  cJSON_AddStringToObject(output,"voice",robotic?"ash":"cedar");
+  conversationUsbLog(robotic?"SPEECH_REALTIME voice=ash":"SPEECH_REALTIME voice=cedar");
+  return sendSpeechEvent(socket,event);
+}
+bool queueSpeechResponse(WebSocketsClient &socket, const char *text) {
+  cJSON *event=cJSON_CreateObject();
+  cJSON_AddStringToObject(event,"type","conversation.item.create");
+  auto *item=cJSON_AddObjectToObject(event,"item");
+  cJSON_AddStringToObject(item,"type","message");
+  cJSON_AddStringToObject(item,"role","user");
+  auto *content=cJSON_AddArrayToObject(item,"content");
+  auto *script=cJSON_CreateObject();
+  cJSON_AddItemToArray(content,script);
+  cJSON_AddStringToObject(script,"type","input_text");
+  cJSON_AddStringToObject(script,"text",text);
+  return sendSpeechEvent(socket,event)
+      && socket.sendTXT("{\"type\":\"response.create\"}");
 }
 void speechDownloadTask(void *argument) {
-  auto *body=(PCMBody*)argument;
-  body->error=esp_http_client_perform(body->http);
-  body->code.store(esp_http_client_get_status_code(body->http));
-  body->completeData=esp_http_client_is_complete_data_received(body->http);
-  esp_http_client_cleanup(body->http);
+  auto *body=static_cast<PCMBody*>(argument);
+  {
+    WebSocketsClient socket;
+    String auth="Bearer "; auth+=body->key;
+    bool finished=false, requested=false;
+    String fragments;
+    constexpr size_t MAX_EVENT=65536;
+    auto handleEvent=[&](const uint8_t *data, size_t length) {
+      cJSON *event=cJSON_ParseWithLength(reinterpret_cast<const char*>(data),length);
+      const char *type=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event,"type"));
+      if (!type || !strcmp(type,"error")) {
+        if (!type) conversationUsbLog("SPEECH_REALTIME invalid_event");
+        else {
+          const auto *error=cJSON_GetObjectItemCaseSensitive(event,"error");
+          const char *code=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(error,"code"));
+          if(code && strlen(code)<64 && strspn(code,"abcdefghijklmnopqrstuvwxyz0123456789_")==strlen(code)) {
+            char msg[96]; snprintf(msg,sizeof(msg),"SPEECH_REALTIME error_code=%s",code); conversationUsbLog(msg);
+          }
+        }
+        finished=true;
+        // The detailed server error may contain the script. Keep only a fixed diagnostic.
+        if (type) conversationUsbLog("SPEECH_REALTIME server_error");
+      } else if (!strcmp(type,"session.created")) {
+        conversationUsbLog("SPEECH_REALTIME session_created");
+        if (!configureSpeech(socket,body->robotic)) { conversationUsbLog("SPEECH_REALTIME session_send_failed"); finished=true; }
+      } else if (!strcmp(type,"session.updated") && !requested) {
+        conversationUsbLog("SPEECH_REALTIME session_updated");
+        requested=queueSpeechResponse(socket,body->text);
+        if (!requested) { conversationUsbLog("SPEECH_REALTIME response_send_failed"); finished=true; }
+      } else if (!strcmp(type,"response.created")) {
+        conversationUsbLog("SPEECH_REALTIME response_created");
+      } else if (requested && !strcmp(type,"response.output_audio.delta")) {
+        const char *delta=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event,"delta"));
+        size_t n=0;
+        const size_t used=body->size.load();
+        if (!delta) { conversationUsbLog("SPEECH_REALTIME missing_audio_delta"); finished=true; }
+        else {
+          int result=mbedtls_base64_decode(body->data+used,MAX_PCM-used,&n,
+              reinterpret_cast<const unsigned char*>(delta),strlen(delta));
+          if (result || n%2) {
+            char msg[96];snprintf(msg,sizeof(msg),"SPEECH_REALTIME pcm_decode_error=%d chunk_bytes=%u",result,(unsigned)n);conversationUsbLog(msg);
+            if (result==MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL) body->overflow.store(true);
+            finished=true;
+          } else if (n) {
+            if (!used) body->first=millis()-body->began;
+            body->size.store(used+n); // Publish only after the bytes have been written.
+          }
+        }
+      } else if (requested && !strcmp(type,"response.done")) {
+        auto *response=cJSON_GetObjectItemCaseSensitive(event,"response");
+        const char *status=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(response,"status"));
+        body->completeData=status && !strcmp(status,"completed") && body->size.load()>0;
+        if (!body->completeData) {
+          const auto *details=cJSON_GetObjectItemCaseSensitive(response,"status_details");
+          const auto *error=cJSON_GetObjectItemCaseSensitive(details,"error");
+          const char *code=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(error,"code"));
+          char msg[140]; snprintf(msg,sizeof(msg),"SPEECH_REALTIME incomplete_response status=%s code=%s",
+            status && strlen(status)<24 && strspn(status,"abcdefghijklmnopqrstuvwxyz_")==strlen(status)?status:"unknown",
+            code && strlen(code)<64 && strspn(code,"abcdefghijklmnopqrstuvwxyz0123456789_")==strlen(code)?code:"unknown");
+          conversationUsbLog(msg);
+        }
+        finished=true;
+      }
+      cJSON_Delete(event);
+    };
+    socket.onEvent([&](WStype_t type,uint8_t *data,size_t length) {
+      if (finished || speechCancelled(*body)) return;
+      if (type==WStype_CONNECTED) {
+        body->code.store(101); // HTTP upgrade, not a Speech API HTTP 200.
+        socket.setAuthorization(""); // No reconnect/reuse of the credential.
+      } else if (type==WStype_DISCONNECTED || type==WStype_ERROR) {
+        if (body->code.load()==101) conversationUsbLog("SPEECH_REALTIME disconnected");
+        if (!body->code.load() && data && length>=8 && !memcmp(data,"HTTP ",5) &&
+            data[5]>='1' && data[5]<='5' && data[6]>='0' && data[6]<='9' &&
+            data[7]>='0' && data[7]<='9') {
+          body->code.store((data[5]-'0')*100+(data[6]-'0')*10+data[7]-'0');
+        }
+        finished=true;
+      } else if (type==WStype_TEXT || (type==WStype_BIN && length && data[0]=='{')) {
+        if (length<=MAX_EVENT) handleEvent(data,length); else { conversationUsbLog("SPEECH_REALTIME frame_too_large"); finished=true; }
+      } else if (type==WStype_FRAGMENT_TEXT_START || type==WStype_FRAGMENT ||
+                 type==WStype_FRAGMENT_FIN) {
+        if (type==WStype_FRAGMENT_TEXT_START) fragments="";
+        if (length>MAX_EVENT-fragments.length() ||
+            (length && !fragments.concat(reinterpret_cast<const char*>(data),length))) {
+          finished=true;
+        } else if (type==WStype_FRAGMENT_FIN) {
+          handleEvent(reinterpret_cast<const uint8_t*>(fragments.c_str()),fragments.length());
+          fragments="";
+        }
+      }
+    });
+    socket.beginSslWithBundle("api.openai.com",443,
+        "/v1/realtime?model=gpt-realtime-2.1-mini",realtimeCertStart,
+        reinterpret_cast<uintptr_t>(realtimeCertEnd)-reinterpret_cast<uintptr_t>(realtimeCertStart),"");
+    socket.setExtraHeaders("");
+    socket.setAuthorization(auth.c_str());
+    memset(auth.begin(),0,auth.length());
+    socket.setReconnectInterval(1000); // Pace failed TLS attempts during initial connection.
+    while (!finished && !speechCancelled(*body) && millis()-body->began<45000) {
+      socket.loop();
+      delay(2);
+    }
+    // Closing this one-response connection stops generation on cancellation.
+    socket.disconnect();
+  }
   body->complete=millis()-body->began;
-  body->done.store(true); // owner must wait for this before freeing body/payload
+  body->done.store(true); // No callbacks may access the caller's buffer after this point.
   vTaskDelete(nullptr);
 }
 void performSpeech(const SpeechJob &job) {
@@ -100,46 +228,20 @@ void performSpeech(const SpeechJob &job) {
   busy.store(true); sampleCount.store(0); lastHttp.store(0); lastError.store(0);
   auto *pcm = (uint8_t*)ps_malloc(MAX_PCM);
   if (!pcm) { lastError.store(1); busy.store(false); return; }
-  cJSON *request = cJSON_CreateObject();
-  cJSON_AddStringToObject(request,"model","gpt-4o-mini-tts");
-  cJSON_AddStringToObject(request,"voice","onyx");
-  cJSON_AddStringToObject(request,"input",job.text);
-  cJSON_AddStringToObject(request,"response_format","pcm");
-  cJSON_AddNumberToObject(request,"speed",1.0);
-  cJSON_AddStringToObject(request,"instructions",robot.load()?
-    "Speak in English as SKYNET, a fictional synthetic cybernetic machine inspired by 1980s Terminator science fiction. Use a very deep bass register, firm chest resonance, flat pitch, minimal emotion and short clipped syllables. Sound cold, mechanical and controlled, never cheerful or conversational. Keep consonants crisp and words clearly intelligible, at a normal speaking pace without long dramatic pauses. Speak exactly the supplied text. Do not add introductions, sound effects, or extra words.":
-    "Speak clearly in English in a calm, steady low voice at a normal speaking pace. Speak exactly the supplied text, without introductions or extra words.");
-  char *payload = cJSON_PrintUnformatted(request);
-  cJSON_Delete(request);
-  PCMBody body{}; body.data=pcm; body.generation=job.generation; body.began=millis();
-  esp_http_client_config_t config = {};
-  config.url="https://api.openai.com/v1/audio/speech";
-  config.method=HTTP_METHOD_POST;
-  config.timeout_ms=45000;
-  config.crt_bundle_attach=esp_crt_bundle_attach;
-  config.event_handler=pcmEvent;
-  config.user_data=&body;
-  config.disable_auto_redirect=true;
-  config.buffer_size=4096;
-  esp_http_client_handle_t http = payload ? esp_http_client_init(&config) : nullptr;
+  PCMBody body{};
+  body.data=pcm; body.generation=job.generation; body.began=millis();
+  body.text=job.text; body.key=job.key; body.robotic=robot.load();
   uint32_t startMs=0, underruns=0;
   bool started=false, failed=false;
-  if (http) {
-    String authorization="Bearer "; authorization+=job.key;
-    esp_http_client_set_header(http,"Authorization",authorization.c_str());
-    esp_http_client_set_header(http,"Content-Type","application/json");
-    esp_http_client_set_post_field(http,payload,strlen(payload));
-    body.http=http;
-    if (xTaskCreatePinnedToCore(speechDownloadTask,"speech-download",16384,&body,2,nullptr,1)!=pdPASS) {
-      esp_http_client_cleanup(http);body.error=ESP_ERR_NO_MEM;body.done.store(true);
-    }
-  } else {body.error=ESP_ERR_NO_MEM;body.done.store(true);}
-  constexpr size_t PREBUFFER=AUDIO_RATE; // 500 ms PCM, not the whole utterance
+  if (xTaskCreatePinnedToCore(speechDownloadTask,"speech-download",16384,&body,2,nullptr,1)!=pdPASS)
+    body.done.store(true);
+  constexpr size_t PREBUFFER=AUDIO_RATE * 4; // 2 s at 16-bit mono; absorbs Realtime burst gaps.
   while (!body.done.load() && body.size.load()<PREBUFFER && generation.load()==job.generation && voice.load()) delay(5);
   if (generation.load()!=job.generation || !voice.load()) lastError.store(5);
-  else if (body.code.load()!=200 || body.size.load()<2 || body.overflow.load()) lastError.store(2);
+  else if (body.overflow.load()) lastError.store(3);
+  else if (body.code.load()!=101 || body.size.load()<2 || (body.done.load() && !body.completeData)) lastError.store(2);
   else if (xSemaphoreTake(outputLock,pdMS_TO_TICKS(1000))==pdTRUE) {
-    const bool robotic=robot.load();
+    const bool robotic=body.robotic;
     size_t initial=std::min(PREBUFFER,body.size.load())/2;
     double gain=speechGain((int16_t*)pcm,initial,robotic,[](){delay(1);});
     // Leading silence must not permanently leave the utterance too quiet.
@@ -147,19 +249,31 @@ void performSpeech(const SpeechJob &job) {
     playing.store(true);amplifier(true);started=true;startMs=millis()-body.began;
     char startLog[160];snprintf(startLog,sizeof(startLog),"SPEECH_START {\"first_ms\":%lu,\"start_ms\":%lu,\"download_done\":%s}",body.first,startMs,body.done.load()?"true":"false");conversationUsbLog(startLog);
     SourceLeveler speechLevel(true);
+    float lowBand=0; // Reset for each reply; applied only in the SKYNET voice mode.
     size_t consumed=0;
     int16_t block[512];
     while (generation.load()==job.generation && voice.load()) {
+      const bool downloadDone=body.done.load();
       size_t available=body.size.load()/2;
       size_t count=std::min((size_t)512,available-consumed);
       if (!count) {
-        if (body.done.load()) break;
+        if (downloadDone) break;
         ++underruns;
         // Stop DMA replaying stale samples if the network temporarily stalls.
         memset(block,0,sizeof(block));audio.write((uint8_t*)block,sizeof(block));delay(1);continue;
       }
       const auto *samples=(const int16_t*)pcm;
-      for(size_t i=0;i<count;++i) block[i]=leveledSpeech(samples[consumed+i],consumed+i,robotic,gain);
+      for(size_t i=0;i<count;++i) {
+        const int16_t raw=samples[consumed+i];
+        int16_t shaped=raw;
+        if (robotic) {
+          // Emphasize the low register and soften the bright edge without
+          // changing playback speed or losing the dry consonants.
+          lowBand+=.11f*(raw-lowBand);
+          shaped=(int16_t)std::fmax(-32768.,std::fmin(32767.,.76f*raw+.42f*lowBand));
+        }
+        block[i]=leveledSpeech(shaped,consumed+i,robotic,gain);
+      }
       speechLevel.process(block,count);
       applyOutputVolume(block,count,volume.load(),outputGain);
       size_t offset=0;
@@ -176,12 +290,11 @@ void performSpeech(const SpeechJob &job) {
     if(generation.load()!=job.generation || !voice.load())lastError.store(5);
   } else lastError.store(4);
   if(lastError.load())body.abort.store(true);
-  while(!body.done.load()) delay(5); // producer owns http and may still be copying
+  while(!body.done.load()) delay(5); // producer owns the socket and may still be copying
   const int code=body.code.load();lastHttp.store(code);
-  if(!lastError.load() && (body.error!=ESP_OK || code!=200 || !body.completeData || body.overflow.load() || body.size.load()%2))lastError.store(body.overflow.load()?3:2);
-  if(payload)cJSON_free(payload);
+  if(!lastError.load() && (code!=101 || !body.completeData || body.overflow.load() || body.size.load()%2))lastError.store(body.overflow.load()?3:2);
   char diagnostic[320];snprintf(diagnostic,sizeof(diagnostic),"SPEECH {\"http\":%d,\"bytes\":%u,\"samples\":%lu,\"error\":%d,\"first_ms\":%lu,\"start_ms\":%lu,\"download_ms\":%lu,\"underruns\":%lu,\"streamed\":%s}",code,(unsigned)body.size.load(),(unsigned long)sampleCount.load(),lastError.load(),body.first,startMs,body.complete,underruns,started && startMs<body.complete?"true":"false");conversationUsbLog(diagnostic);
-  char formatLog[160];snprintf(formatLog,sizeof(formatLog),"SPEECH_FORMAT {\"type\":\"%s\",\"complete\":%s,\"prefix\":\"%02x%02x%02x%02x\"}",body.contentType,body.completeData?"true":"false",pcm[0],pcm[1],pcm[2],pcm[3]);conversationUsbLog(formatLog);
+  char formatLog[160];snprintf(formatLog,sizeof(formatLog),"SPEECH_FORMAT {\"type\":\"audio/pcm\",\"complete\":%s}",body.completeData?"true":"false");conversationUsbLog(formatLog);
   free(pcm);
   busy.store(false);
 }

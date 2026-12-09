@@ -2,18 +2,26 @@
 
 ## ESP32 firmware
 
-Tested with Arduino CLI and Arduino-ESP32 **3.2.0**, using the core's built-in libraries and camera driver. No additional Arduino libraries are required.
+The Realtime voice firmware builds with Arduino CLI, Arduino-ESP32 **3.3.12** and the **WebSockets 2.7.2** library (Markus Sattler).
 
 ```sh
 arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-arduino-cli core install esp32:esp32@3.2.0 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=16M,PSRAM=opi,PartitionScheme=huge_app" --output-dir build/firmware firmware/PortfolioAI
+arduino-cli core install esp32:esp32@3.3.12 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli lib install "WebSockets@2.7.2"
+python tools/prepare_realtime_websockets.py "$HOME/Documents/Arduino/libraries/WebSockets" build/deps/WebSockets
+arduino-cli compile --library build/deps/WebSockets --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=16M,PSRAM=opi,PartitionScheme=huge_app" --output-dir build/firmware firmware/PortfolioAI
 arduino-cli upload --port COM6 --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=16M,PSRAM=opi,PartitionScheme=huge_app" --input-dir build/firmware firmware/PortfolioAI
 ```
 
-Replace COM6 with your actual board port. Close any program using that port before upload. Use 16MB flash, OPI PSRAM and Huge APP partitioning. USB CDC on boot and hardware USB mode are required.
+Adjust the source library path to Arduino CLI's user libraries directory. The helper leaves that installation untouched and uses PSRAM for larger Realtime frames. Run it once per fresh build directory. Replace COM6 with your actual board port. Close any program using that port before upload. Use 16MB flash, OPI PSRAM and Huge APP partitioning. USB CDC on boot and hardware USB mode are required.
 
-The prerelease archive includes the original tested application, bootloader and partition binaries, plus a merged image for an initial installation. A merged image writes the full flash address range and can overwrite stored settings. Prefer the source upload workflow for subsequent updates; keep your card configuration available.
+Build the firmware from the v0.4.16 source archive. The build generates application, bootloader and partition binaries and a merged image for initial installation. A merged image writes the full flash address range and can overwrite stored settings. Prefer the source upload workflow for subsequent updates; keep your card configuration available.
+
+### Voice smoke test after upload
+
+Use the existing DOS client and the board's configured OpenAI project key. With voice enabled, submit a short text prompt and check that the board reads the displayed reply aloud. Try a longer reply and switch voice off during playback: audio should stop, and turning voice back on should allow a new reply. Confirm that a reply still appears with voice disabled. Realtime uses Ash in Skynet mode and Cedar in normal mode, with the existing on-board voice effects; it may not sound identical to Onyx or reproduce every word exactly. USB diagnostics report HTTP 101 for a successful WebSocket upgrade; `SPEECH` with `error: 0`, nonzero `samples`, and `SPEECH_FORMAT` with `complete: true` indicate a completed playback stream.
+
+For microphone input, use `/talk` and check that a spoken prompt is transcribed, answered and read aloud. It uses the same card API key and sends captured speech to OpenAI for transcription.
 
 ## Portfolio DOS client
 

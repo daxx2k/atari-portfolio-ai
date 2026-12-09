@@ -57,9 +57,9 @@ The enclosure files are hosted on MakerWorld; firmware, DOS software and wiring 
 
 ## Get started
 
-The current prerelease is [v0.4.15](https://github.com/daxx2k/atari-portfolio-ai/releases/tag/v0.4.15). It pairs **ESP32 firmware 0.4.15** with **Portfolio client 0.4.14**; their version numbers are independent.
+The current prerelease is [v0.4.16](https://github.com/daxx2k/atari-portfolio-ai/releases/tag/v0.4.16). It pairs **ESP32 firmware 0.4.16** with **Portfolio client 0.4.14**; their version numbers are independent.
 
-1. Follow [BUILD.md](docs/BUILD.md) to build and upload the ESP32 firmware, or use the prerelease binaries for the exact supported board.
+1. Follow [BUILD.md](docs/BUILD.md) to build and upload the ESP32 firmware for the supported board. v0.4.16 ships as source; the DOS client is included as a ready-to-copy binary.
 2. Copy `portfolio/AI.COM` to the Portfolio memory card.
 3. Copy `config/AISETUP.EXAMPLE.TXT` to the card as `AISETUP.TXT`. Fill in your Wi-Fi credentials, OpenAI API key, location and time zone.
 4. Disconnect the card from USB before inserting it into the Portfolio. **Never connect card USB while the card is inserted in the Portfolio.**

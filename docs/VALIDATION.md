@@ -2,7 +2,7 @@
 
 ## Release checks
 
-Fresh release-folder compilation, client binary reproducibility, native DSP tests, client emulation, compact radio packet/config persistence tests and a credential audit are recorded in `validation/release-checks.json` after completion.
+The v0.4.16 build, DOS client reproducibility, UART/radio emulation and source archive privacy check are recorded in `validation/release-checks.json`. The Ash/Cedar integration was tested on a development board before this release. The complete v0.4.16 microphone-to-speaker path has not been tested on the physical device.
 
 ## Previous actual-hardware feedback
 

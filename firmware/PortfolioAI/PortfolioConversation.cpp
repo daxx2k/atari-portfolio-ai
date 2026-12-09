@@ -54,7 +54,7 @@ void le16(uint8_t *p,uint16_t v) { p[0]=v;p[1]=v>>8; }
 void le32(uint8_t *p,uint32_t v) { le16(p,v);le16(p+2,v>>16); }
 String transcribe(const int16_t *pcm,size_t samples) {
   const char *boundary="portfolioMicBoundary04";
-  String prefix="--"+String(boundary)+"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n--"+boundary+"\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
+  String prefix="--"+String(boundary)+"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n--"+boundary+"\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
   String suffix="\r\n--"+String(boundary)+"--\r\n";
   size_t size=prefix.length()+44+samples*2+suffix.length();
   auto *payload=(uint8_t*)ps_malloc(size);if (!payload) return "";
